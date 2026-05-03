@@ -86,14 +86,14 @@ int CCpuUsageItem::GetItemWidth() const
 
 void CCpuUsageItem::SetUsage(double usage)
 {
+    std::lock_guard<std::mutex> lk(m_mtx);
     m_usage = max(0.0, min(1.0, usage));
 }
 
-inline COLORREF CCpuUsageItem::CalculateBarColor() const
+inline COLORREF CCpuUsageItem::CalculateBarColor(double usage) const
 {
     // 高使用率优先显示（性能优化：重新排列条件优先级）
-    if (m_usage >= 0.9) return RGB(217, 66, 53);  // 红色
-    // if (m_usage >= 0.5) return RGB(246, 182, 78); // 橙色
+    if (usage >= 0.9) return RGB(217, 66, 53);  // 红色
     
     // 根据核心类型设置颜色
     if (m_is_e_core) {
@@ -125,6 +125,12 @@ void CCpuUsageItem::DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mo
     HDC dc = (HDC)hDC;
     RECT rect = { x, y, x + w, y + h };
     
+    double usage = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        usage = m_usage;
+    }
+
     // 使用缓存的背景画刷
     COLORREF bg_color = dark_mode ? RGB(32, 32, 32) : RGB(255, 255, 255);
     if (!m_cachedBgBrush || m_lastBgColor != bg_color || m_lastDarkMode != dark_mode) {
@@ -136,7 +142,7 @@ void CCpuUsageItem::DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mo
     FillRect(dc, &rect, m_cachedBgBrush);
 
     // 计算条形图颜色
-    COLORREF bar_color = CalculateBarColor();
+    COLORREF bar_color = CalculateBarColor(usage);
     
     // 使用缓存的条形画刷
     if (!m_cachedBarBrush || m_lastBarColor != bar_color) {
@@ -145,7 +151,7 @@ void CCpuUsageItem::DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mo
         m_lastBarColor = bar_color;
     }
 
-    int bar_height = static_cast<int>(h * m_usage);
+    int bar_height = static_cast<int>(h * usage);
     if (bar_height > 0) {
         RECT bar_rect = { x, y + (h - bar_height), x + w, y + h };
         FillRect(dc, &bar_rect, m_cachedBarBrush);
@@ -164,6 +170,7 @@ CNvidiaMonitorItem::CNvidiaMonitorItem()
     : m_cachedGraphics(nullptr), m_lastHdc(nullptr)
 {
     wcscpy_s(m_value_text, L"N/A");
+    wcscpy_s(m_ret_buf, L"N/A");
 
     HDC hdc = GetDC(NULL);
     HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
@@ -203,7 +210,9 @@ const wchar_t* CNvidiaMonitorItem::GetItemLableText() const
 
 const wchar_t* CNvidiaMonitorItem::GetItemValueText() const
 {
-    return m_value_text;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    wcscpy_s(m_ret_buf, m_value_text);
+    return m_ret_buf;
 }
 
 const wchar_t* CNvidiaMonitorItem::GetItemValueSampleText() const
@@ -221,9 +230,8 @@ int CNvidiaMonitorItem::GetItemWidth() const
     return m_width;
 }
 
-inline COLORREF CNvidiaMonitorItem::CalculateTextColor(bool dark_mode) const 
+inline COLORREF CNvidiaMonitorItem::CalculateTextColor(bool dark_mode, const wchar_t* current_value) const 
 {
-    const wchar_t* current_value = GetItemValueText();
     if (wcscmp(current_value, L"过热") == 0) return RGB(217, 66, 53);
     if (wcscmp(current_value, L"功耗") == 0) return RGB(246, 182, 78);
     return dark_mode ? RGB(255, 255, 255) : RGB(0, 0, 0);
@@ -237,6 +245,14 @@ void CNvidiaMonitorItem::DrawItem(void* hDC, int x, int y, int w, int h, bool da
     int icon_size = min(w, h) - 2;
     int icon_y_offset = (h - icon_size) / 2;
 
+    bool has_error;
+    wchar_t value_text[128];
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        has_error = m_has_system_error;
+        wcscpy_s(value_text, m_value_text);
+    }
+
     // 缓存Graphics对象
     if (!m_cachedGraphics || m_lastHdc != dc) {
         if (m_cachedGraphics) delete m_cachedGraphics;
@@ -246,27 +262,29 @@ void CNvidiaMonitorItem::DrawItem(void* hDC, int x, int y, int w, int h, bool da
     }
     
     // 使用缓存的Graphics对象绘制圆形
-    Color circle_color = m_has_system_error ? Color(217, 66, 53) : Color(118, 202, 83);
+    Color circle_color = has_error ? Color(217, 66, 53) : Color(118, 202, 83);
     SolidBrush circle_brush(circle_color);
     m_cachedGraphics->FillEllipse(&circle_brush, 
         x + LEFT_MARGIN, y + icon_y_offset, icon_size, icon_size);
 
     // --- 绘制文本 ---
     RECT text_rect = { x + LEFT_MARGIN + icon_size + 4, y, x + w, y + h };
-    COLORREF value_text_color = CalculateTextColor(dark_mode);
+    COLORREF value_text_color = CalculateTextColor(dark_mode, value_text);
     
     SetTextColor(dc, value_text_color);
     SetBkMode(dc, TRANSPARENT);
-    DrawTextW(dc, GetItemValueText(), -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, value_text, -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
 void CNvidiaMonitorItem::SetValue(const wchar_t* value)
 {
+    std::lock_guard<std::mutex> lk(m_mtx);
     wcscpy_s(m_value_text, value);
 }
 
 void CNvidiaMonitorItem::SetSystemErrorStatus(bool has_error)
 {
+    std::lock_guard<std::mutex> lk(m_mtx);
     m_has_system_error = has_error;
 }
 
@@ -279,6 +297,7 @@ CTempMonitorItem::CTempMonitorItem(const wchar_t* name, const wchar_t* id, const
     wcscpy_s(m_item_id, id);
     wcscpy_s(m_label, label);
     wcscpy_s(m_value_text, L"N/A");
+    wcscpy_s(m_ret_buf, L"N/A");
 
     // Calculate width
     HDC hdc = GetDC(NULL);
@@ -312,7 +331,9 @@ const wchar_t* CTempMonitorItem::GetItemLableText() const
 
 const wchar_t* CTempMonitorItem::GetItemValueText() const
 {
-    return m_value_text;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    wcscpy_s(m_ret_buf, m_value_text);
+    return m_ret_buf;
 }
 
 const wchar_t* CTempMonitorItem::GetItemValueSampleText() const
@@ -332,6 +353,7 @@ int CTempMonitorItem::GetItemWidth() const
 
 void CTempMonitorItem::SetValue(int temp)
 {
+    std::lock_guard<std::mutex> lk(m_mtx);
     m_temp = temp;
     if (temp > 0)
         swprintf_s(m_value_text, L"%d°C", temp);
@@ -339,10 +361,10 @@ void CTempMonitorItem::SetValue(int temp)
         wcscpy_s(m_value_text, L"N/A");
 }
 
-COLORREF CTempMonitorItem::GetTemperatureColor() const
+COLORREF CTempMonitorItem::GetTemperatureColor(int temp) const
 {
-    if (m_temp >= 80) return RGB(217, 66, 53); // Red
-    if (m_temp >= 70) return RGB(246, 182, 78); // Orange
+    if (temp >= 80) return RGB(217, 66, 53); // Red
+    if (temp >= 70) return RGB(246, 182, 78); // Orange
     return RGB(118, 202, 83);                  // Green
 }
 
@@ -350,6 +372,14 @@ void CTempMonitorItem::DrawItem(void* hDC, int x, int y, int w, int h, bool dark
 {
     HDC dc = (HDC)hDC;
     RECT rect = { x, y, x + w, y + h };
+
+    int temp;
+    wchar_t value_text[32];
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        temp = m_temp;
+        wcscpy_s(value_text, m_value_text);
+    }
 
     // Draw background
     HBRUSH bg_brush = CreateSolidBrush(RGB(0, 0, 0));
@@ -365,10 +395,10 @@ void CTempMonitorItem::DrawItem(void* hDC, int x, int y, int w, int h, bool dark
     DrawTextW(dc, m_label, -1, &label_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Draw value
-    COLORREF value_color = (m_temp > 0) ? GetTemperatureColor() : label_color;
+    COLORREF value_color = (temp > 0) ? GetTemperatureColor(temp) : label_color;
     SetTextColor(dc, value_color);
     RECT value_rect = rect;
-    DrawTextW(dc, m_value_text, -1, &value_rect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, value_text, -1, &value_rect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 }
 
 
@@ -415,10 +445,14 @@ CCPUCoreBarsPlugin::CCPUCoreBarsPlugin()
     m_all_items.push_back(m_cpu_temp_item);
     m_gpu_temp_item = new CTempMonitorItem(L"GPU温度(动态颜色)", L"gpu_temp", L"");
     m_all_items.push_back(m_gpu_temp_item);
+
+    StartWorker();
 }
 
 CCPUCoreBarsPlugin::~CCPUCoreBarsPlugin()
 {
+    StopWorker();
+
     if (m_query) PdhCloseQuery(m_query);
     for (auto item : m_all_items) delete item;
     ShutdownNVML();
@@ -435,24 +469,58 @@ IPluginItem* CCPUCoreBarsPlugin::GetItem(int index)
 
 void CCPUCoreBarsPlugin::DataRequired()
 {
-    UpdateCpuUsage();
-    UpdateGpuLimitReason();
-    
     // 更新温度项的文本
     if (m_cpu_temp_item) m_cpu_temp_item->SetValue(m_cpu_temp);
     if (m_gpu_temp_item) m_gpu_temp_item->SetValue(m_gpu_temp);
 
-    // 减少事件日志查询频率 - 60秒检查一次
-    DWORD current_time = GetTickCount();
-    if (current_time - m_last_error_check_time > ERROR_CHECK_INTERVAL_MS) {
-        UpdateWheaErrorCount();
-        UpdateNvlddmkmErrorCount();
-        m_last_error_check_time = current_time;
+    // 唤醒工作线程
+    {
+        std::lock_guard<std::mutex> lk(m_cvMtx);
+        m_data_requested = true;
     }
-    
-    if (m_gpu_item) {
-        bool has_error = (m_cached_whea_count > 0 || m_cached_nvlddmkm_count > 0);
-        m_gpu_item->SetSystemErrorStatus(has_error);
+    m_cv.notify_all();
+}
+
+void CCPUCoreBarsPlugin::StartWorker()
+{
+    if (m_worker.joinable()) return;
+    m_stop.store(false);
+    m_worker = std::thread(&CCPUCoreBarsPlugin::WorkerLoop, this);
+}
+
+void CCPUCoreBarsPlugin::StopWorker()
+{
+    m_stop.store(true);
+    m_cv.notify_all();
+    if (m_worker.joinable()) m_worker.detach();
+}
+
+void CCPUCoreBarsPlugin::WorkerLoop()
+{
+    while (!m_stop.load()) {
+        {
+            std::unique_lock<std::mutex> lk(m_cvMtx);
+            // 等待 DataRequired 唤醒，或最多等待 1000ms
+            m_cv.wait_for(lk, std::chrono::milliseconds(1000), [this]{ return m_stop.load() || m_data_requested; });
+            m_data_requested = false;
+        }
+        
+        if (m_stop.load()) break;
+
+        UpdateCpuUsage();
+        UpdateGpuLimitReason();
+
+        DWORD current_time = GetTickCount();
+        if (current_time - m_last_error_check_time > ERROR_CHECK_INTERVAL_MS || m_last_error_check_time == 0) {
+            UpdateWheaErrorCount();
+            UpdateNvlddmkmErrorCount();
+            m_last_error_check_time = current_time;
+        }
+        
+        if (m_gpu_item) {
+            bool has_error = (m_cached_whea_count > 0 || m_cached_nvlddmkm_count > 0);
+            m_gpu_item->SetSystemErrorStatus(has_error);
+        }
     }
 }
 

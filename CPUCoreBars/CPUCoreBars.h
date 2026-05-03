@@ -7,6 +7,10 @@
 #include <gdiplus.h> 
 #include "PluginInterface.h"
 #include "nvml.h"
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <condition_variable>
 
 using namespace Gdiplus;
 
@@ -34,11 +38,12 @@ private:
     void DrawECoreSymbol(HDC hDC, const RECT& rect, bool dark_mode);
     
     // 新增：内联函数声明
-    inline COLORREF CalculateBarColor() const;
+    inline COLORREF CalculateBarColor(double usage) const;
     
     // 原有成员变量
     int m_core_index;
     double m_usage = 0.0;
+    mutable std::mutex m_mtx;
     wchar_t m_item_name[32];
     wchar_t m_item_id[32];
     bool m_is_e_core;
@@ -80,12 +85,14 @@ public:
 
 private:
     // 新增：内联函数声明
-    inline COLORREF CalculateTextColor(bool dark_mode) const;
+    inline COLORREF CalculateTextColor(bool dark_mode, const wchar_t* current_value) const;
     
     // 原有成员变量
     wchar_t m_value_text[128];
+    mutable wchar_t m_ret_buf[128];
     int m_width = 100;
     bool m_has_system_error = false;
+    mutable std::mutex m_mtx;
     
     // 新增：Graphics对象缓存
     mutable Graphics* m_cachedGraphics;
@@ -115,14 +122,16 @@ public:
     void SetValue(int temp);
 
 private:
-    COLORREF GetTemperatureColor() const;
+    COLORREF GetTemperatureColor(int temp) const;
 
     wchar_t m_item_name[32];
     wchar_t m_item_id[32];
     wchar_t m_label[16];
     wchar_t m_value_text[32];
+    mutable wchar_t m_ret_buf[32];
     int m_temp = 0;
     int m_width = 0;
+    mutable std::mutex m_mtx;
 };
 
 
@@ -153,6 +162,11 @@ private:
     void UpdateWheaErrorCount();
     void UpdateNvlddmkmErrorCount();
     
+    // 新增：工作线程相关
+    void StartWorker();
+    void StopWorker();
+    void WorkerLoop();
+
     // 新增：优化的事件日志查询函数
     DWORD QueryEventLogCount(LPCWSTR provider_name);
 
@@ -187,4 +201,11 @@ private:
     DWORD m_cached_nvlddmkm_count;
     DWORD m_last_error_check_time;
     static const DWORD ERROR_CHECK_INTERVAL_MS = 300000; // 检查间隔
+
+    // 工作线程变量
+    std::thread m_worker;
+    std::atomic<bool> m_stop{false};
+    std::mutex m_cvMtx;
+    std::condition_variable m_cv;
+    bool m_data_requested{false};
 };
