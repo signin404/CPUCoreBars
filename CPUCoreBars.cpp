@@ -426,17 +426,7 @@ CCPUCoreBarsPlugin::CCPUCoreBarsPlugin()
         bool is_e_core = (m_core_efficiency[i] == 0);
         m_all_items.push_back(new CCpuUsageItem(i, is_e_core));
     }
-    if (PdhOpenQuery(nullptr, 0, &m_query) == ERROR_SUCCESS)
-    {
-        m_counters.resize(m_num_cores);
-        for (int i = 0; i < m_num_cores; ++i)
-        {
-            wchar_t counter_path[128];
-            swprintf_s(counter_path, L"\\Processor(%d)\\%% Processor Time", i);
-            PdhAddCounterW(m_query, counter_path, 0, &m_counters[i]);
-        }
-        PdhCollectQueryData(m_query);
-    }
+
     InitNVML();
 
     // 创建并添加温度监控项
@@ -453,7 +443,6 @@ CCPUCoreBarsPlugin::~CCPUCoreBarsPlugin()
 {
     StopWorker();
 
-    if (m_query) PdhCloseQuery(m_query);
     for (auto item : m_all_items) delete item;
     ShutdownNVML();
     GdiplusShutdown(m_gdiplusToken);
@@ -497,10 +486,21 @@ void CCPUCoreBarsPlugin::StopWorker()
 
 void CCPUCoreBarsPlugin::WorkerLoop()
 {
+    // PDH 查询必须在调用它的同一线程中创建和管理
+    if (PdhOpenQuery(nullptr, 0, &m_query) == ERROR_SUCCESS) {
+        m_counters.resize(m_num_cores);
+        for (int i = 0; i < m_num_cores; ++i) {
+            wchar_t counter_path[128];
+            swprintf_s(counter_path, L"\\Processor(%d)\\%% Processor Time", i);
+            PdhAddCounterW(m_query, counter_path, 0, &m_counters[i]);
+        }
+        PdhCollectQueryData(m_query);
+    }
+
     while (!m_stop.load()) {
         {
             std::unique_lock<std::mutex> lk(m_cvMtx);
-            // 仅等待 DataRequired 唤醒 移除超时机制以避免与主程序的定时器发生竞争
+            // 仅等待 DataRequired 唤醒，移除超时机制以避免与主程序的定时器发生竞争
             m_cv.wait(lk, [this]{ return m_stop.load() || m_data_requested; });
             m_data_requested = false;
         }
@@ -521,6 +521,12 @@ void CCPUCoreBarsPlugin::WorkerLoop()
             bool has_error = (m_cached_whea_count > 0 || m_cached_nvlddmkm_count > 0);
             m_gpu_item->SetSystemErrorStatus(has_error);
         }
+    }
+
+    // 退出线程前清理 PDH
+    if (m_query) {
+        PdhCloseQuery(m_query);
+        m_query = nullptr;
     }
 }
 
