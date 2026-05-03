@@ -486,6 +486,10 @@ void CCPUCoreBarsPlugin::StopWorker()
 
 void CCPUCoreBarsPlugin::WorkerLoop()
 {
+    // 初始化 COM，某些 PDH 计数器和 EvtQuery 依赖 COM 环境
+    // 在后台线程中如果不初始化 COM，可能会导致获取数据失败或出现异常值
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
     // PDH 查询必须在调用它的同一线程中创建和管理
     if (PdhOpenQuery(nullptr, 0, &m_query) == ERROR_SUCCESS) {
         m_counters.resize(m_num_cores);
@@ -527,6 +531,11 @@ void CCPUCoreBarsPlugin::WorkerLoop()
     if (m_query) {
         PdhCloseQuery(m_query);
         m_query = nullptr;
+    }
+
+    // 清理 COM
+    if (SUCCEEDED(hrCom)) {
+        CoUninitialize();
     }
 }
 
@@ -610,10 +619,11 @@ void CCPUCoreBarsPlugin::UpdateCpuUsage()
 {
     if (!m_query) return;
 
-    // 限制 PDH 采集频率 防止两次采集间隔过短导致计算出 100% 的错误数据
+    // 限制 PDH 采集频率，最小间隔设为 800ms。
+    // 间隔过短会导致 PDH 计算速率时出现除零错误或精度溢出（表现为 100%）
     DWORD current_time = GetTickCount();
-    if (m_last_cpu_update_time != 0 && current_time - m_last_cpu_update_time < 500) {
-        return;
+    if (m_last_cpu_update_time != 0 && current_time - m_last_cpu_update_time < 800) {
+        return; 
     }
     m_last_cpu_update_time = current_time;
 
@@ -621,16 +631,12 @@ void CCPUCoreBarsPlugin::UpdateCpuUsage()
         for (int i = 0; i < m_num_cores; ++i) {
             PDH_FMT_COUNTERVALUE value;
             if (PdhGetFormattedCounterValue(m_counters[i], PDH_FMT_DOUBLE, nullptr, &value) == ERROR_SUCCESS) {
-                if(auto cpu_item = dynamic_cast<CCpuUsageItem*>(m_all_items[i]))
-                {
+                if(auto cpu_item = dynamic_cast<CCpuUsageItem*>(m_all_items[i])) {
                     cpu_item->SetUsage(value.doubleValue / 100.0);
                 }
-            } else {
-                if(auto cpu_item = dynamic_cast<CCpuUsageItem*>(m_all_items[i]))
-                {
-                    cpu_item->SetUsage(0.0);
-                }
             }
+            // 移除 else 分支：如果获取失败（如间隔过短导致计算失败），
+            // 保留上一次的有效值，而不是强行归零，避免画面闪烁为 0%。
         }
     }
 }
